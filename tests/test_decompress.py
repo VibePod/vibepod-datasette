@@ -3016,6 +3016,15 @@ class ProxyAndSessionDashboardSqlTests(unittest.TestCase):
         charts = self.metadata["plugins"]["datasette-dashboards"][dashboard]["charts"]
         return self.proxy.execute(charts[chart]["query"], {**params, **overrides}).fetchone()[0]
 
+    def test_http_requests_and_proxy_hosts_do_not_reload_themselves(self):
+        # A page load runs every chart query against proxy.db, so a reload every
+        # minute keeps a large database busy while nobody is looking.
+        dashboards = self.metadata["plugins"]["datasette-dashboards"]
+
+        for slug in ("http-requests", "proxy-hosts"):
+            with self.subTest(dashboard=slug):
+                self.assertNotIn("autorefresh", dashboards[slug]["settings"])
+
     def test_proxy_dashboards_filter_time_on_the_bare_column(self):
         # datetime(r.timestamp) hides the column from idx_http_requests_ts, and
         # then every chart scans the whole table, request bodies included.

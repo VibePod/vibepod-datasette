@@ -543,6 +543,9 @@ Agent Proxy Requests) away from that:
 Without those indexes, short ranges are fast and `30d` or `all` still read most of the
 database.
 
+HTTP Requests and Proxy Hosts do not reload themselves, because every page load runs all of
+their chart queries. Reload the page to pick up new traffic.
+
 ## Agent Sessions Dashboard
 
 Open `http://localhost:8001/-/dashboards/agent-sessions` to view session and message usage by agent over time. It is built on the `logs` database (`sessions` and `messages` tables).

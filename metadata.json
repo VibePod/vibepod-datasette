@@ -1122,8 +1122,7 @@
         "title": "HTTP Requests Dashboard",
         "description": "Traffic, status, host, and error trends from vibepod-proxy.",
         "settings": {
-          "allow_fullscreen": true,
-          "autorefresh": 1
+          "allow_fullscreen": true
         },
         "layout": [
           [
@@ -1476,8 +1475,7 @@
         "title": "Proxy Hosts Dashboard",
         "description": "Blocked hosts, hosts that passed with the filter active, and hosts by traffic from vibepod-proxy.",
         "settings": {
-          "allow_fullscreen": true,
-          "autorefresh": 1
+          "allow_fullscreen": true
         },
         "layout": [
           [
