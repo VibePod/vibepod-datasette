@@ -2767,6 +2767,201 @@ class ProxyAndSessionDashboardSqlTests(unittest.TestCase):
         # A request the proxy captured without a profile must stay visible.
         self.assertEqual(rows[("unknown", "passed")], 1)
 
+    HOSTS_PARAMS = {
+        "time_range": "all",
+        "host_query": "",
+        "agent": "all",
+        "profile": "all",
+        "row_limit": 50,
+    }
+    HOSTS_TABLES = ("blocked_hosts_table", "passed_hosts_table", "hosts_by_traffic_table")
+
+    def _hosts_dashboard(self):
+        return self.metadata["plugins"]["datasette-dashboards"]["proxy-hosts"]
+
+    def _hosts_rows(self, chart, **overrides):
+        sql = self._hosts_dashboard()["charts"][chart]["query"]
+        cursor = self.proxy.execute(sql, {**self.HOSTS_PARAMS, **overrides})
+        columns = [column[0] for column in cursor.description]
+        return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
+
+    def _hosts_request(self, request_id, host, blocked, filter_mode, profile="work"):
+        self.proxy.execute(
+            "INSERT INTO http_requests (id, timestamp, method, source_container_name, "
+            "source_container_id, host, path, blocked, filter_mode, block_reason, profile) "
+            "VALUES (?, '2026-07-26T11:00:00+00:00', 'GET', 'vibepod-tau-1', 'c1', ?, '/', "
+            "?, ?, ?, ?)",
+            (request_id, host, blocked, filter_mode, "allow-miss" if blocked else None, profile),
+        )
+        self.proxy.commit()
+
+    def test_every_proxy_hosts_chart_query_runs(self):
+        for name in self._hosts_dashboard()["charts"]:
+            with self.subTest(chart=name):
+                self._hosts_rows(name)
+
+    def test_proxy_hosts_filter_queries_list_what_the_proxy_recorded(self):
+        filters = self._hosts_dashboard()["filters"]
+
+        def options(key):
+            return [row[0] for row in self.proxy.execute(filters[key]["query"])]
+
+        # "all" leads so the default selection is the first entry; a request
+        # captured without a profile is offered as "unknown", not dropped.
+        self.assertEqual(options("profile"), ["all", "personal", "unknown", "work"])
+        self.assertEqual(options("agent"), ["all", "tau"])
+
+    def test_proxy_hosts_layout_places_every_chart_on_a_four_column_grid(self):
+        dashboard = self._hosts_dashboard()
+
+        for row in dashboard["layout"]:
+            self.assertEqual(len(row), 4)
+        placed = {name for row in dashboard["layout"] for name in row}
+        self.assertEqual(placed, set(dashboard["charts"]))
+
+    def test_every_proxy_hosts_chart_honours_every_filter(self):
+        # The dashboard promises that a filter never applies to only some
+        # panels, and that no query asks for a parameter it does not offer.
+        dashboard = self._hosts_dashboard()
+        offered = set(dashboard["filters"])
+
+        for name, chart in dashboard["charts"].items():
+            with self.subTest(chart=name):
+                used = set(re.findall(r":([a-z_]+)", chart["query"]))
+                self.assertLessEqual(used, offered)
+                self.assertLessEqual({"time_range", "host_query", "agent", "profile"}, used)
+                self.assertEqual("row_limit" in used, name in self.HOSTS_TABLES)
+
+    def test_proxy_hosts_blocked_table_names_the_host_and_the_reason(self):
+        self.assertEqual(
+            self._hosts_rows("blocked_hosts_table"),
+            [
+                {
+                    "host": "evil.example",
+                    "profile": "work",
+                    "filter_mode": "allow",
+                    "block_reason": "allow-miss",
+                    "hits": 1,
+                    "last_seen": "2026-07-26T10:00:00+00:00",
+                },
+            ],
+        )
+
+    def test_proxy_hosts_passed_table_needs_an_active_filter(self):
+        # With the filter off nothing was decided, so the host is traffic but
+        # not a deny-list candidate.
+        self._hosts_request("off", "open.example", 0, None)
+
+        passed = self._hosts_rows("passed_hosts_table")
+        traffic = {row["host"] for row in self._hosts_rows("hosts_by_traffic_table")}
+
+        self.assertEqual(
+            [(row["host"], row["profile"], row["filter_mode"], row["hits"]) for row in passed],
+            [("api.groq.com", "personal", "allow", 1), ("api.groq.com", "unknown", "allow", 1)],
+        )
+        self.assertIn("open.example", traffic)
+        self.assertEqual(self._hosts_rows("passed_requests"), [{"passed_requests": 2}])
+
+    def test_proxy_hosts_traffic_table_counts_blocked_requests_per_host(self):
+        rows = self._hosts_rows("hosts_by_traffic_table")
+
+        self.assertEqual(
+            [
+                (row["host"], row["request_count"], row["blocked_count"], row["error_count"])
+                for row in rows
+            ],
+            [("api.groq.com", 2, 0, 0), ("evil.example", 1, 1, 0)],
+        )
+        self.assertEqual(rows[0]["avg_duration_ms"], 12.5)
+        self.assertEqual(rows[0]["last_seen"], "2026-07-26T10:00:00+00:00")
+        self.assertEqual(self._hosts_rows("distinct_hosts"), [{"distinct_hosts": 2}])
+        self.assertEqual(
+            [(row["host"], row["request_count"]) for row in self._hosts_rows("host_breakdown")],
+            [("api.groq.com", 2), ("evil.example", 1)],
+        )
+
+    def test_proxy_hosts_profile_filter_narrows_every_panel(self):
+        def hosts(chart):
+            return [row["host"] for row in self._hosts_rows(chart, profile="work")]
+
+        self.assertEqual(hosts("blocked_hosts_table"), ["evil.example"])
+        self.assertEqual(hosts("passed_hosts_table"), [])
+        self.assertEqual(hosts("hosts_by_traffic_table"), ["evil.example"])
+        self.assertEqual(hosts("host_breakdown"), ["evil.example"])
+        self.assertEqual(
+            self._hosts_rows("decisions_by_profile", profile="work"),
+            [{"profile": "work", "series": "blocked", "hits": 1}],
+        )
+        self.assertEqual(
+            self._hosts_rows("blocked_requests", profile="personal"),
+            [{"blocked_requests": 0}],
+        )
+        self.assertEqual(
+            self._hosts_rows("distinct_hosts", profile="unknown"),
+            [{"distinct_hosts": 1}],
+        )
+
+    def test_proxy_hosts_host_agent_and_time_filters_reach_the_filter_tables(self):
+        for overrides in (
+            {"host_query": "GROQ"},
+            {"agent": "codex"},
+            # The fixture is months old, so any rolling window excludes it.
+            {"time_range": "24h"},
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertEqual(self._hosts_rows("blocked_hosts_table", **overrides), [])
+                self.assertEqual(
+                    self._hosts_rows("blocked_requests", **overrides),
+                    [{"blocked_requests": 0}],
+                )
+        self.assertEqual(
+            [row["host"] for row in self._hosts_rows("passed_hosts_table", host_query="GROQ")],
+            ["api.groq.com", "api.groq.com"],
+        )
+        self.assertEqual(self._hosts_rows("passed_hosts_table", agent="codex"), [])
+        self.assertEqual(len(self._hosts_rows("blocked_hosts_table", agent="tau")), 1)
+
+    def test_proxy_hosts_groups_hosts_recorded_as_null_and_as_empty_together(self):
+        # Both spellings read as "unknown"; grouping on the raw column would
+        # list that label twice.
+        self._hosts_request("nullhost", None, 1, "allow")
+        self._hosts_request("emptyhost", "", 1, "allow")
+
+        unknown = [
+            row for row in self._hosts_rows("blocked_hosts_table") if row["host"] == "unknown"
+        ]
+
+        self.assertEqual([row["hits"] for row in unknown], [2])
+
+    def test_proxy_hosts_row_limit_caps_every_table(self):
+        for index in range(12):
+            self._hosts_request(f"blk{index}", f"h{index:02}.example", 1, "allow")
+            self._hosts_request(f"ok{index}", f"h{index:02}.example", 0, "allow")
+
+        for table in self.HOSTS_TABLES:
+            with self.subTest(table=table):
+                self.assertGreater(len(self._hosts_rows(table)), 10)
+                self.assertEqual(len(self._hosts_rows(table, row_limit=10)), 10)
+                # The filter form's minimum is not enforced by the URL, so the
+                # query clamps it; the form sends the value as text.
+                self.assertEqual(len(self._hosts_rows(table, row_limit="3")), 10)
+        # The bar chart keeps its own fixed size regardless of the table limit.
+        self.assertEqual(len(self._hosts_rows("host_breakdown", row_limit=500)), 12)
+
+    def test_proxy_hosts_filter_mode_reads_none_when_nothing_matches(self):
+        self.assertEqual(self._hosts_rows("filter_mode_now"), [{"filter_mode": "allow"}])
+        self.assertEqual(
+            self._hosts_rows("filter_mode_now", host_query="no-such-host"),
+            [{"filter_mode": "none"}],
+        )
+        # A newer request under another mode wins, but only within the filters.
+        self._hosts_request("denied", "ads.example", 1, "deny", profile="strict")
+        self.assertEqual(self._hosts_rows("filter_mode_now"), [{"filter_mode": "deny"}])
+        self.assertEqual(
+            self._hosts_rows("filter_mode_now", profile="work"),
+            [{"filter_mode": "allow"}],
+        )
+
 
 class LegacySourceSchemaTests(unittest.TestCase):
     """Databases written before profiles were logged must still be ingestible.
