@@ -504,7 +504,9 @@ It includes:
 - passed with filter active table: host, profile, filter mode, hits, last seen (`deny` mode
   rows are candidates for the deny list); requests captured with the filter off are not listed
 - hosts by traffic table: requests, blocked requests, errors, average duration and last seen
-  per host
+  per host; each host links to its individual requests in Datasette's table view
+  (`/proxy/http_requests`, newest first, limited to the dashboard's time range, with the
+  `body` and `headers` columns hidden; open a row to see the full request)
 
 Available dashboard filters:
 
@@ -521,6 +523,25 @@ The same panels also sit on the HTTP Requests dashboard, in a narrower grid with
 counts. Unlike there, every query here reads `http_requests.profile`, `blocked` and
 `filter_mode`. Against a proxy that does not record those columns yet, this whole dashboard
 reports SQL errors; use the HTTP Requests dashboard until the proxy is updated.
+
+The host link carries the host and the time range, not the agent or profile filter.
+
+### Proxy dashboard performance
+
+`proxy.db` stores every request and response body, and in `http_requests` the filter columns
+(`filter_mode`, `block_reason`) sit behind the body. A query that scans the table for them
+reads every body. Two things keep the proxy-backed dashboards (HTTP Requests, Proxy Hosts,
+Agent Proxy Requests) away from that:
+
+- their time filters compare the stored `timestamp` string directly, so the proxy's
+  `idx_http_requests_ts` index limits each query to the selected range; this relies on the
+  proxy writing UTC ISO 8601 timestamps, which it always does
+- a proxy that ships the dashboard indexes (`idx_http_requests_dash`,
+  `idx_http_requests_host_ts`, `idx_http_responses_dash`, `idx_http_errors_req`) answers the
+  dashboard queries from those indexes alone, for every time range
+
+Without those indexes, short ranges are fast and `30d` or `all` still read most of the
+database.
 
 ## Agent Sessions Dashboard
 
