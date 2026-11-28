@@ -1,4 +1,5 @@
 import gzip
+import html
 import importlib
 import json
 import re
@@ -2654,6 +2655,26 @@ class AgentTokenSqlTests(unittest.TestCase):
         self.assertEqual(build_usage_cache.agent_from_container(None), "unknown")
 
 
+class UrlencodeFunctionTests(unittest.TestCase):
+    def test_reserved_characters_are_percent_encoded(self):
+        self.assertEqual(decompress._urlencode("a&b<c> d/é"), "a%26b%3Cc%3E%20d%2F%C3%A9")
+
+    def test_host_names_pass_through_unchanged(self):
+        self.assertEqual(decompress._urlencode("api.groq.com"), "api.groq.com")
+
+    def test_null_stays_null_and_other_types_are_read_as_text(self):
+        self.assertIsNone(decompress._urlencode(None))
+        self.assertEqual(decompress._urlencode(b"a b"), "a%20b")
+        self.assertEqual(decompress._urlencode(443), "443")
+
+    def test_it_is_registered_as_a_sql_function(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        decompress.prepare_connection(conn)
+
+        self.assertEqual(conn.execute("SELECT urlencode('a b&c')").fetchone()[0], "a%20b%26c")
+
+
 class ProxyAndSessionDashboardSqlTests(unittest.TestCase):
     """Run the proxy- and logs-backed chart queries against their real schemas.
 
@@ -2720,6 +2741,8 @@ class ProxyAndSessionDashboardSqlTests(unittest.TestCase):
         self.proxy = sqlite3.connect(Path(self.tmp.name) / "proxy.db")
         self.addCleanup(self.proxy.close)
         self.proxy.executescript(self.PROXY_SCHEMA)
+        # The host link is built with urlencode(), which the plugin registers.
+        decompress.prepare_connection(self.proxy)
         # One blocked and one passed request, on different profiles.
         self.proxy.executemany(
             "INSERT INTO http_requests (id, timestamp, method, source_container_name, "
@@ -2859,7 +2882,7 @@ class ProxyAndSessionDashboardSqlTests(unittest.TestCase):
         self._hosts_request("off", "open.example", 0, None)
 
         passed = self._hosts_rows("passed_hosts_table")
-        traffic = {row["host"] for row in self._hosts_rows("hosts_by_traffic_table")}
+        traffic = set(self._host_names("hosts_by_traffic_table"))
 
         self.assertEqual(
             [(row["host"], row["profile"], row["filter_mode"], row["hits"]) for row in passed],
@@ -2872,11 +2895,12 @@ class ProxyAndSessionDashboardSqlTests(unittest.TestCase):
         rows = self._hosts_rows("hosts_by_traffic_table")
 
         self.assertEqual(
-            [
-                (row["host"], row["request_count"], row["blocked_count"], row["error_count"])
-                for row in rows
-            ],
-            [("api.groq.com", 2, 0, 0), ("evil.example", 1, 1, 0)],
+            self._host_names("hosts_by_traffic_table"),
+            ["api.groq.com", "evil.example"],
+        )
+        self.assertEqual(
+            [(row["request_count"], row["blocked_count"], row["error_count"]) for row in rows],
+            [(2, 0, 0), (1, 1, 0)],
         )
         self.assertEqual(rows[0]["avg_duration_ms"], 12.5)
         self.assertEqual(rows[0]["last_seen"], "2026-07-26T10:00:00+00:00")
@@ -2888,7 +2912,7 @@ class ProxyAndSessionDashboardSqlTests(unittest.TestCase):
 
     def test_proxy_hosts_profile_filter_narrows_every_panel(self):
         def hosts(chart):
-            return [row["host"] for row in self._hosts_rows(chart, profile="work")]
+            return self._host_names(chart, profile="work")
 
         self.assertEqual(hosts("blocked_hosts_table"), ["evil.example"])
         self.assertEqual(hosts("passed_hosts_table"), [])
@@ -3050,6 +3074,58 @@ class ProxyAndSessionDashboardSqlTests(unittest.TestCase):
                         self._count(dashboard, chart, params, time_range=time_range),
                         expected,
                     )
+
+    LINK_TAIL = "&amp;_sort_desc=timestamp&amp;_nocol=body&amp;_nocol=headers&amp;_nosuggest=1"
+
+    def _host_names(self, chart, **overrides):
+        # Hosts by traffic renders the host as a link; the others as plain text.
+        return [
+            html.unescape(re.sub(r"<[^>]+>", "", row["host"]))
+            for row in self._hosts_rows(chart, **overrides)
+        ]
+
+    def _traffic_cell(self, host, **overrides):
+        rows = self._hosts_rows("hosts_by_traffic_table", **overrides)
+        return next(row["host"] for row in rows if host in row["host"])
+
+    def test_proxy_hosts_traffic_host_links_to_that_hosts_requests(self):
+        self.assertEqual(
+            self._traffic_cell("evil.example"),
+            '<a href="/proxy/http_requests?host__exact=evil.example'
+            f'{self.LINK_TAIL}">evil.example</a>',
+        )
+
+    def test_proxy_hosts_traffic_link_carries_the_time_window(self):
+        self._aged_request("two-hours", timedelta(hours=2))
+
+        cell = self._traffic_cell("recent.example", time_range="4h")
+
+        # The same bound the dashboard filtered on, so the target page counts
+        # the requests this row counted. "all" has no bound to carry.
+        self.assertRegex(
+            cell,
+            r"host__exact=recent\.example&amp;timestamp__gte="
+            r"\d{4}-\d{2}-\d{2}T\d{2}%3A\d{2}%3A\d{2}&amp;_sort_desc=timestamp",
+        )
+        self.assertNotIn("timestamp__gte", self._traffic_cell("recent.example"))
+
+    def test_proxy_hosts_traffic_link_neutralises_hostile_host_names(self):
+        # Hosts are whatever an agent asked the proxy for, and the dashboard
+        # writes table cells as HTML.
+        hostile = 'a&b<i>"c.example'
+        self._hosts_request("hostile", hostile, 0, "allow")
+
+        cell = self._traffic_cell("c.example")
+
+        self.assertRegex(cell, r'^<a href="[^"<>]*">[^"<>]*</a>$')
+        self.assertIn("host__exact=a%26b%3Ci%3E%22c.example&amp;", cell)
+        self.assertIn(">a&amp;b&lt;i&gt;&quot;c.example</a>", cell)
+        self.assertIn(hostile, self._host_names("hosts_by_traffic_table"))
+
+    def test_proxy_hosts_traffic_leaves_unknown_hosts_unlinked(self):
+        self._hosts_request("nullhost", None, 0, "allow")
+
+        self.assertEqual(self._traffic_cell("unknown"), "unknown")
 
 
 class LegacySourceSchemaTests(unittest.TestCase):
