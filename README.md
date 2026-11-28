@@ -7,6 +7,7 @@ Datasette container for browsing both VibePod SQLite databases:
 - proxy requests include origin container name via `http_requests.source_container_name`
 - all-agent token usage dashboard via `datasette-dashboards` at `/-/dashboards/agent-tokens`
 - built-in HTTP observability dashboard via `datasette-dashboards` at `/-/dashboards/http-requests`
+- proxy hosts dashboard (blocked, passed and busiest hosts) via `datasette-dashboards` at `/-/dashboards/proxy-hosts`
 - agent sessions dashboard via `datasette-dashboards` at `/-/dashboards/agent-sessions`
 - agent proxy requests dashboard via `datasette-dashboards` at `/-/dashboards/agent-proxy-requests`
 - `usage.db` with per-call token usage materialized from `proxy.db` by `scripts/build_usage_cache.py`,
@@ -485,6 +486,41 @@ when it applies a policy; against a proxy that does not record it yet, only thos
 report an error, the rest of the dashboard is unaffected.
 
 If the dashboard reports that `http_requests` is missing, start VibePod traffic capture first (the proxy DB schema is created by `vibepod-proxy` once traffic is recorded).
+
+## Proxy Hosts Dashboard
+
+Open `http://localhost:8001/-/dashboards/proxy-hosts` for a host-by-host view of proxied
+traffic: what the filter blocked, what it let through, and where the requests went. It is built
+on the `proxy` database (`http_requests`, `http_responses`, `http_errors`).
+
+It includes:
+
+- summary cards: filter mode last seen, blocked requests, requests passed with the filter
+  active, distinct hosts
+- filter decisions by profile (blocked vs passed)
+- top hosts by traffic chart (the 12 busiest hosts, colored by error count)
+- blocked hosts table: host, profile, filter mode, block reason, hits, last seen (`allow-miss`
+  rows are candidates for the allow list)
+- passed with filter active table: host, profile, filter mode, hits, last seen (`deny` mode
+  rows are candidates for the deny list); requests captured with the filter off are not listed
+- hosts by traffic table: requests, blocked requests, errors, average duration and last seen
+  per host
+
+Available dashboard filters:
+
+- time range (`1h`, `2h`, `4h`, `24h`, `7d`, `30d`, `3m`, `6m`, `1y`, `all`; default `24h`)
+- host substring match
+- agent (derived from `source_container_name`, e.g. `vibepod-codex-...` -> `codex`)
+- profile (populated from `http_requests.profile`; requests without one read as `unknown`)
+- table row limit (10–500, default 50) for the three tables
+
+Every filter applies to every panel. That includes the filter mode card: it shows the mode
+last seen for the selected agent, profile, host and time range, or `none` when nothing matches.
+
+The same panels also sit on the HTTP Requests dashboard, in a narrower grid with fixed row
+counts. Unlike there, every query here reads `http_requests.profile`, `blocked` and
+`filter_mode`. Against a proxy that does not record those columns yet, this whole dashboard
+reports SQL errors; use the HTTP Requests dashboard until the proxy is updated.
 
 ## Agent Sessions Dashboard
 
