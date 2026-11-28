@@ -2676,6 +2676,12 @@ class ProxyAndSessionDashboardSqlTests(unittest.TestCase):
         timestamp TEXT, error_type TEXT, message TEXT);
     CREATE TABLE websocket_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT,
         timestamp TEXT, direction TEXT, type TEXT, content BLOB);
+    CREATE INDEX idx_http_requests_ts ON http_requests(timestamp);
+    CREATE INDEX idx_http_requests_host ON http_requests(host);
+    CREATE INDEX idx_http_requests_source_container_name
+        ON http_requests(source_container_name);
+    CREATE INDEX idx_http_requests_profile ON http_requests(profile);
+    CREATE INDEX idx_http_responses_req ON http_responses(request_id);
     """
 
     LOGS_SCHEMA = """
@@ -2961,6 +2967,89 @@ class ProxyAndSessionDashboardSqlTests(unittest.TestCase):
             self._hosts_rows("filter_mode_now", profile="work"),
             [{"filter_mode": "allow"}],
         )
+
+    PROXY_DASHBOARDS = ("http-requests", "proxy-hosts", "agent-proxy-requests")
+    AGENT_PROXY_PARAMS = {
+        "time_range": "all",
+        "time_bucket": "auto",
+        "agent": "all",
+        "request_limit": 100,
+    }
+
+    def _aged_request(self, request_id, age):
+        # Stamped the way the proxy does it: UTC, ISO 8601, microseconds.
+        stamp = (datetime.now(UTC) - age).isoformat()
+        self.proxy.execute(
+            "INSERT INTO http_requests (id, timestamp, method, source_container_name, "
+            "source_container_id, host, path, blocked, filter_mode, block_reason, profile) "
+            "VALUES (?, ?, 'GET', 'vibepod-tau-1', 'c1', 'recent.example', '/', 1, 'allow', "
+            "'allow-miss', 'work')",
+            (request_id, stamp),
+        )
+        self.proxy.commit()
+
+    def _count(self, dashboard, chart, params, **overrides):
+        charts = self.metadata["plugins"]["datasette-dashboards"][dashboard]["charts"]
+        return self.proxy.execute(charts[chart]["query"], {**params, **overrides}).fetchone()[0]
+
+    def test_proxy_dashboards_filter_time_on_the_bare_column(self):
+        # datetime(r.timestamp) hides the column from idx_http_requests_ts, and
+        # then every chart scans the whole table, request bodies included.
+        dashboards = self.metadata["plugins"]["datasette-dashboards"]
+
+        for slug in self.PROXY_DASHBOARDS:
+            for name, chart in dashboards[slug]["charts"].items():
+                with self.subTest(dashboard=slug, chart=name):
+                    self.assertNotIn("datetime(r.timestamp) >=", chart["query"])
+                    self.assertEqual(
+                        ":time_range" in chart["query"],
+                        "(r.timestamp >= CASE WHEN COALESCE(:time_range," in chart["query"],
+                    )
+
+    def test_time_filter_can_seek_the_timestamp_index(self):
+        dashboards = self.metadata["plugins"]["datasette-dashboards"]
+
+        for slug, chart in (
+            ("http-requests", "total_errors"),
+            ("proxy-hosts", "blocked_requests"),
+            ("agent-proxy-requests", "total_proxy_requests"),
+        ):
+            with self.subTest(dashboard=slug):
+                fragment = re.search(
+                    r"\(r\.timestamp >= CASE WHEN .*? END\) END\)",
+                    dashboards[slug]["charts"][chart]["query"],
+                )[0]
+                plan = self.proxy.execute(
+                    f"EXPLAIN QUERY PLAN SELECT COUNT(*) FROM http_requests r WHERE {fragment}",
+                    {"time_range": "24h"},
+                ).fetchall()
+
+                self.assertIn("idx_http_requests_ts (timestamp>?)", plan[0][3])
+
+    def test_time_ranges_are_rolling_windows_on_every_proxy_dashboard(self):
+        self._aged_request("two-hours", timedelta(hours=2))
+        self._aged_request("two-days", timedelta(days=2))
+
+        # Every range, per dashboard: the fixture rows are months old, so only
+        # "all" reaches them.
+        cases = (
+            ("proxy-hosts", "blocked_requests", self.HOSTS_PARAMS, {"1h": 0, "4h": 1, "7d": 2}, 3),
+            ("http-requests", "total_requests", self.PROXY_PARAMS, {"1h": 0, "4h": 1, "7d": 2}, 5),
+            (
+                "agent-proxy-requests",
+                "total_proxy_requests",
+                self.AGENT_PROXY_PARAMS,
+                {"24h": 1, "7d": 2},
+                5,
+            ),
+        )
+        for dashboard, chart, params, windows, everything in cases:
+            for time_range, expected in {**windows, "all": everything}.items():
+                with self.subTest(dashboard=dashboard, time_range=time_range):
+                    self.assertEqual(
+                        self._count(dashboard, chart, params, time_range=time_range),
+                        expected,
+                    )
 
 
 class LegacySourceSchemaTests(unittest.TestCase):
