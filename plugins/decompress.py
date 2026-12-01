@@ -18,6 +18,7 @@ evaluation are cheap without holding every cached body in memory.
 import gzip
 import hashlib
 import json
+import urllib.parse
 from collections import OrderedDict
 
 from datasette import hookimpl
@@ -382,9 +383,23 @@ def _extract_usage(data, host=None):
     return result
 
 
+def _urlencode(value):
+    """Percent-encode a value for use inside a URL query string.
+
+    Dashboards build links out of captured data (a host name, a timestamp),
+    and table cells are rendered as HTML, so nothing is left unencoded.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    return urllib.parse.quote(str(value), safe="")
+
+
 @hookimpl
 def prepare_connection(conn):
     conn.create_function("ungzip", 1, _ungzip)
     conn.create_function("decode_body", 1, _ungzip)
     conn.create_function("extract_model", 1, _extract_model)
     conn.create_function("extract_usage", 2, _extract_usage)
+    conn.create_function("urlencode", 1, _urlencode)

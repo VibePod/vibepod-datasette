@@ -1,4 +1,5 @@
 import gzip
+import html
 import importlib
 import json
 import re
@@ -2654,6 +2655,26 @@ class AgentTokenSqlTests(unittest.TestCase):
         self.assertEqual(build_usage_cache.agent_from_container(None), "unknown")
 
 
+class UrlencodeFunctionTests(unittest.TestCase):
+    def test_reserved_characters_are_percent_encoded(self):
+        self.assertEqual(decompress._urlencode("a&b<c> d/é"), "a%26b%3Cc%3E%20d%2F%C3%A9")
+
+    def test_host_names_pass_through_unchanged(self):
+        self.assertEqual(decompress._urlencode("api.groq.com"), "api.groq.com")
+
+    def test_null_stays_null_and_other_types_are_read_as_text(self):
+        self.assertIsNone(decompress._urlencode(None))
+        self.assertEqual(decompress._urlencode(b"a b"), "a%20b")
+        self.assertEqual(decompress._urlencode(443), "443")
+
+    def test_it_is_registered_as_a_sql_function(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        decompress.prepare_connection(conn)
+
+        self.assertEqual(conn.execute("SELECT urlencode('a b&c')").fetchone()[0], "a%20b%26c")
+
+
 class ProxyAndSessionDashboardSqlTests(unittest.TestCase):
     """Run the proxy- and logs-backed chart queries against their real schemas.
 
@@ -2676,6 +2697,12 @@ class ProxyAndSessionDashboardSqlTests(unittest.TestCase):
         timestamp TEXT, error_type TEXT, message TEXT);
     CREATE TABLE websocket_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT,
         timestamp TEXT, direction TEXT, type TEXT, content BLOB);
+    CREATE INDEX idx_http_requests_ts ON http_requests(timestamp);
+    CREATE INDEX idx_http_requests_host ON http_requests(host);
+    CREATE INDEX idx_http_requests_source_container_name
+        ON http_requests(source_container_name);
+    CREATE INDEX idx_http_requests_profile ON http_requests(profile);
+    CREATE INDEX idx_http_responses_req ON http_responses(request_id);
     """
 
     LOGS_SCHEMA = """
@@ -2714,6 +2741,8 @@ class ProxyAndSessionDashboardSqlTests(unittest.TestCase):
         self.proxy = sqlite3.connect(Path(self.tmp.name) / "proxy.db")
         self.addCleanup(self.proxy.close)
         self.proxy.executescript(self.PROXY_SCHEMA)
+        # The host link is built with urlencode(), which the plugin registers.
+        decompress.prepare_connection(self.proxy)
         # One blocked and one passed request, on different profiles.
         self.proxy.executemany(
             "INSERT INTO http_requests (id, timestamp, method, source_container_name, "
@@ -2766,6 +2795,346 @@ class ProxyAndSessionDashboardSqlTests(unittest.TestCase):
         self.assertEqual(rows[("personal", "passed")], 1)
         # A request the proxy captured without a profile must stay visible.
         self.assertEqual(rows[("unknown", "passed")], 1)
+
+    HOSTS_PARAMS = {
+        "time_range": "all",
+        "host_query": "",
+        "agent": "all",
+        "profile": "all",
+        "row_limit": 50,
+    }
+    HOSTS_TABLES = ("blocked_hosts_table", "passed_hosts_table", "hosts_by_traffic_table")
+
+    def _hosts_dashboard(self):
+        return self.metadata["plugins"]["datasette-dashboards"]["proxy-hosts"]
+
+    def _hosts_rows(self, chart, **overrides):
+        sql = self._hosts_dashboard()["charts"][chart]["query"]
+        cursor = self.proxy.execute(sql, {**self.HOSTS_PARAMS, **overrides})
+        columns = [column[0] for column in cursor.description]
+        return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
+
+    def _hosts_request(self, request_id, host, blocked, filter_mode, profile="work"):
+        self.proxy.execute(
+            "INSERT INTO http_requests (id, timestamp, method, source_container_name, "
+            "source_container_id, host, path, blocked, filter_mode, block_reason, profile) "
+            "VALUES (?, '2026-07-26T11:00:00+00:00', 'GET', 'vibepod-tau-1', 'c1', ?, '/', "
+            "?, ?, ?, ?)",
+            (request_id, host, blocked, filter_mode, "allow-miss" if blocked else None, profile),
+        )
+        self.proxy.commit()
+
+    def test_every_proxy_hosts_chart_query_runs(self):
+        for name in self._hosts_dashboard()["charts"]:
+            with self.subTest(chart=name):
+                self._hosts_rows(name)
+
+    def test_proxy_hosts_filter_queries_list_what_the_proxy_recorded(self):
+        filters = self._hosts_dashboard()["filters"]
+
+        def options(key):
+            return [row[0] for row in self.proxy.execute(filters[key]["query"])]
+
+        # "all" leads so the default selection is the first entry; a request
+        # captured without a profile is offered as "unknown", not dropped.
+        self.assertEqual(options("profile"), ["all", "personal", "unknown", "work"])
+        self.assertEqual(options("agent"), ["all", "tau"])
+
+    def test_proxy_hosts_layout_places_every_chart_on_a_four_column_grid(self):
+        dashboard = self._hosts_dashboard()
+
+        for row in dashboard["layout"]:
+            self.assertEqual(len(row), 4)
+        placed = {name for row in dashboard["layout"] for name in row}
+        self.assertEqual(placed, set(dashboard["charts"]))
+
+    def test_every_proxy_hosts_chart_honours_every_filter(self):
+        # The dashboard promises that a filter never applies to only some
+        # panels, and that no query asks for a parameter it does not offer.
+        dashboard = self._hosts_dashboard()
+        offered = set(dashboard["filters"])
+
+        for name, chart in dashboard["charts"].items():
+            with self.subTest(chart=name):
+                used = set(re.findall(r":([a-z_]+)", chart["query"]))
+                self.assertLessEqual(used, offered)
+                self.assertLessEqual({"time_range", "host_query", "agent", "profile"}, used)
+                self.assertEqual("row_limit" in used, name in self.HOSTS_TABLES)
+
+    def test_proxy_hosts_blocked_table_names_the_host_and_the_reason(self):
+        self.assertEqual(
+            self._hosts_rows("blocked_hosts_table"),
+            [
+                {
+                    "host": "evil.example",
+                    "profile": "work",
+                    "filter_mode": "allow",
+                    "block_reason": "allow-miss",
+                    "hits": 1,
+                    "last_seen": "2026-07-26T10:00:00+00:00",
+                },
+            ],
+        )
+
+    def test_proxy_hosts_passed_table_needs_an_active_filter(self):
+        # With the filter off nothing was decided, so the host is traffic but
+        # not a deny-list candidate.
+        self._hosts_request("off", "open.example", 0, None)
+
+        passed = self._hosts_rows("passed_hosts_table")
+        traffic = set(self._host_names("hosts_by_traffic_table"))
+
+        self.assertEqual(
+            [(row["host"], row["profile"], row["filter_mode"], row["hits"]) for row in passed],
+            [("api.groq.com", "personal", "allow", 1), ("api.groq.com", "unknown", "allow", 1)],
+        )
+        self.assertIn("open.example", traffic)
+        self.assertEqual(self._hosts_rows("passed_requests"), [{"passed_requests": 2}])
+
+    def test_proxy_hosts_traffic_table_counts_blocked_requests_per_host(self):
+        rows = self._hosts_rows("hosts_by_traffic_table")
+
+        self.assertEqual(
+            self._host_names("hosts_by_traffic_table"),
+            ["api.groq.com", "evil.example"],
+        )
+        self.assertEqual(
+            [(row["request_count"], row["blocked_count"], row["error_count"]) for row in rows],
+            [(2, 0, 0), (1, 1, 0)],
+        )
+        self.assertEqual(rows[0]["avg_duration_ms"], 12.5)
+        self.assertEqual(rows[0]["last_seen"], "2026-07-26T10:00:00+00:00")
+        self.assertEqual(self._hosts_rows("distinct_hosts"), [{"distinct_hosts": 2}])
+        self.assertEqual(
+            [(row["host"], row["request_count"]) for row in self._hosts_rows("host_breakdown")],
+            [("api.groq.com", 2), ("evil.example", 1)],
+        )
+
+    def test_proxy_hosts_profile_filter_narrows_every_panel(self):
+        def hosts(chart):
+            return self._host_names(chart, profile="work")
+
+        self.assertEqual(hosts("blocked_hosts_table"), ["evil.example"])
+        self.assertEqual(hosts("passed_hosts_table"), [])
+        self.assertEqual(hosts("hosts_by_traffic_table"), ["evil.example"])
+        self.assertEqual(hosts("host_breakdown"), ["evil.example"])
+        self.assertEqual(
+            self._hosts_rows("decisions_by_profile", profile="work"),
+            [{"profile": "work", "series": "blocked", "hits": 1}],
+        )
+        self.assertEqual(
+            self._hosts_rows("blocked_requests", profile="personal"),
+            [{"blocked_requests": 0}],
+        )
+        self.assertEqual(
+            self._hosts_rows("distinct_hosts", profile="unknown"),
+            [{"distinct_hosts": 1}],
+        )
+
+    def test_proxy_hosts_host_agent_and_time_filters_reach_the_filter_tables(self):
+        for overrides in (
+            {"host_query": "GROQ"},
+            {"agent": "codex"},
+            # The fixture is months old, so any rolling window excludes it.
+            {"time_range": "24h"},
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertEqual(self._hosts_rows("blocked_hosts_table", **overrides), [])
+                self.assertEqual(
+                    self._hosts_rows("blocked_requests", **overrides),
+                    [{"blocked_requests": 0}],
+                )
+        self.assertEqual(
+            [row["host"] for row in self._hosts_rows("passed_hosts_table", host_query="GROQ")],
+            ["api.groq.com", "api.groq.com"],
+        )
+        self.assertEqual(self._hosts_rows("passed_hosts_table", agent="codex"), [])
+        self.assertEqual(len(self._hosts_rows("blocked_hosts_table", agent="tau")), 1)
+
+    def test_proxy_hosts_groups_hosts_recorded_as_null_and_as_empty_together(self):
+        # Both spellings read as "unknown"; grouping on the raw column would
+        # list that label twice.
+        self._hosts_request("nullhost", None, 1, "allow")
+        self._hosts_request("emptyhost", "", 1, "allow")
+
+        unknown = [
+            row for row in self._hosts_rows("blocked_hosts_table") if row["host"] == "unknown"
+        ]
+
+        self.assertEqual([row["hits"] for row in unknown], [2])
+
+    def test_proxy_hosts_row_limit_caps_every_table(self):
+        for index in range(12):
+            self._hosts_request(f"blk{index}", f"h{index:02}.example", 1, "allow")
+            self._hosts_request(f"ok{index}", f"h{index:02}.example", 0, "allow")
+
+        for table in self.HOSTS_TABLES:
+            with self.subTest(table=table):
+                self.assertGreater(len(self._hosts_rows(table)), 10)
+                self.assertEqual(len(self._hosts_rows(table, row_limit=10)), 10)
+                # The filter form's minimum is not enforced by the URL, so the
+                # query clamps it; the form sends the value as text.
+                self.assertEqual(len(self._hosts_rows(table, row_limit="3")), 10)
+        # The bar chart keeps its own fixed size regardless of the table limit.
+        self.assertEqual(len(self._hosts_rows("host_breakdown", row_limit=500)), 12)
+
+    def test_proxy_hosts_filter_mode_reads_none_when_nothing_matches(self):
+        self.assertEqual(self._hosts_rows("filter_mode_now"), [{"filter_mode": "allow"}])
+        self.assertEqual(
+            self._hosts_rows("filter_mode_now", host_query="no-such-host"),
+            [{"filter_mode": "none"}],
+        )
+        # A newer request under another mode wins, but only within the filters.
+        self._hosts_request("denied", "ads.example", 1, "deny", profile="strict")
+        self.assertEqual(self._hosts_rows("filter_mode_now"), [{"filter_mode": "deny"}])
+        self.assertEqual(
+            self._hosts_rows("filter_mode_now", profile="work"),
+            [{"filter_mode": "allow"}],
+        )
+
+    PROXY_DASHBOARDS = ("http-requests", "proxy-hosts", "agent-proxy-requests")
+    AGENT_PROXY_PARAMS = {
+        "time_range": "all",
+        "time_bucket": "auto",
+        "agent": "all",
+        "request_limit": 100,
+    }
+
+    def _aged_request(self, request_id, age):
+        # Stamped the way the proxy does it: UTC, ISO 8601, microseconds.
+        stamp = (datetime.now(UTC) - age).isoformat()
+        self.proxy.execute(
+            "INSERT INTO http_requests (id, timestamp, method, source_container_name, "
+            "source_container_id, host, path, blocked, filter_mode, block_reason, profile) "
+            "VALUES (?, ?, 'GET', 'vibepod-tau-1', 'c1', 'recent.example', '/', 1, 'allow', "
+            "'allow-miss', 'work')",
+            (request_id, stamp),
+        )
+        self.proxy.commit()
+
+    def _count(self, dashboard, chart, params, **overrides):
+        charts = self.metadata["plugins"]["datasette-dashboards"][dashboard]["charts"]
+        return self.proxy.execute(charts[chart]["query"], {**params, **overrides}).fetchone()[0]
+
+    def test_http_requests_and_proxy_hosts_do_not_reload_themselves(self):
+        # A page load runs every chart query against proxy.db, so a reload every
+        # minute keeps a large database busy while nobody is looking.
+        dashboards = self.metadata["plugins"]["datasette-dashboards"]
+
+        for slug in ("http-requests", "proxy-hosts"):
+            with self.subTest(dashboard=slug):
+                self.assertNotIn("autorefresh", dashboards[slug]["settings"])
+
+    def test_proxy_dashboards_filter_time_on_the_bare_column(self):
+        # datetime(r.timestamp) hides the column from idx_http_requests_ts, and
+        # then every chart scans the whole table, request bodies included.
+        dashboards = self.metadata["plugins"]["datasette-dashboards"]
+
+        for slug in self.PROXY_DASHBOARDS:
+            for name, chart in dashboards[slug]["charts"].items():
+                with self.subTest(dashboard=slug, chart=name):
+                    self.assertNotIn("datetime(r.timestamp) >=", chart["query"])
+                    self.assertEqual(
+                        ":time_range" in chart["query"],
+                        "(r.timestamp >= CASE WHEN COALESCE(:time_range," in chart["query"],
+                    )
+
+    def test_time_filter_can_seek_the_timestamp_index(self):
+        dashboards = self.metadata["plugins"]["datasette-dashboards"]
+
+        for slug, chart in (
+            ("http-requests", "total_errors"),
+            ("proxy-hosts", "blocked_requests"),
+            ("agent-proxy-requests", "total_proxy_requests"),
+        ):
+            with self.subTest(dashboard=slug):
+                fragment = re.search(
+                    r"\(r\.timestamp >= CASE WHEN .*? END\) END\)",
+                    dashboards[slug]["charts"][chart]["query"],
+                )[0]
+                plan = self.proxy.execute(
+                    f"EXPLAIN QUERY PLAN SELECT COUNT(*) FROM http_requests r WHERE {fragment}",
+                    {"time_range": "24h"},
+                ).fetchall()
+
+                self.assertIn("idx_http_requests_ts (timestamp>?)", plan[0][3])
+
+    def test_time_ranges_are_rolling_windows_on_every_proxy_dashboard(self):
+        self._aged_request("two-hours", timedelta(hours=2))
+        self._aged_request("two-days", timedelta(days=2))
+
+        # Every range, per dashboard: the fixture rows are months old, so only
+        # "all" reaches them.
+        cases = (
+            ("proxy-hosts", "blocked_requests", self.HOSTS_PARAMS, {"1h": 0, "4h": 1, "7d": 2}, 3),
+            ("http-requests", "total_requests", self.PROXY_PARAMS, {"1h": 0, "4h": 1, "7d": 2}, 5),
+            (
+                "agent-proxy-requests",
+                "total_proxy_requests",
+                self.AGENT_PROXY_PARAMS,
+                {"24h": 1, "7d": 2},
+                5,
+            ),
+        )
+        for dashboard, chart, params, windows, everything in cases:
+            for time_range, expected in {**windows, "all": everything}.items():
+                with self.subTest(dashboard=dashboard, time_range=time_range):
+                    self.assertEqual(
+                        self._count(dashboard, chart, params, time_range=time_range),
+                        expected,
+                    )
+
+    LINK_TAIL = "&amp;_sort_desc=timestamp&amp;_nocol=body&amp;_nocol=headers&amp;_nosuggest=1"
+
+    def _host_names(self, chart, **overrides):
+        # Hosts by traffic renders the host as a link; the others as plain text.
+        return [
+            html.unescape(re.sub(r"<[^>]+>", "", row["host"]))
+            for row in self._hosts_rows(chart, **overrides)
+        ]
+
+    def _traffic_cell(self, host, **overrides):
+        rows = self._hosts_rows("hosts_by_traffic_table", **overrides)
+        return next(row["host"] for row in rows if host in row["host"])
+
+    def test_proxy_hosts_traffic_host_links_to_that_hosts_requests(self):
+        self.assertEqual(
+            self._traffic_cell("evil.example"),
+            '<a href="/proxy/http_requests?host__exact=evil.example'
+            f'{self.LINK_TAIL}">evil.example</a>',
+        )
+
+    def test_proxy_hosts_traffic_link_carries_the_time_window(self):
+        self._aged_request("two-hours", timedelta(hours=2))
+
+        cell = self._traffic_cell("recent.example", time_range="4h")
+
+        # The same bound the dashboard filtered on, so the target page counts
+        # the requests this row counted. "all" has no bound to carry.
+        self.assertRegex(
+            cell,
+            r"host__exact=recent\.example&amp;timestamp__gte="
+            r"\d{4}-\d{2}-\d{2}T\d{2}%3A\d{2}%3A\d{2}&amp;_sort_desc=timestamp",
+        )
+        self.assertNotIn("timestamp__gte", self._traffic_cell("recent.example"))
+
+    def test_proxy_hosts_traffic_link_neutralises_hostile_host_names(self):
+        # Hosts are whatever an agent asked the proxy for, and the dashboard
+        # writes table cells as HTML.
+        hostile = 'a&b<i>"c.example'
+        self._hosts_request("hostile", hostile, 0, "allow")
+
+        cell = self._traffic_cell("c.example")
+
+        self.assertRegex(cell, r'^<a href="[^"<>]*">[^"<>]*</a>$')
+        self.assertIn("host__exact=a%26b%3Ci%3E%22c.example&amp;", cell)
+        self.assertIn(">a&amp;b&lt;i&gt;&quot;c.example</a>", cell)
+        self.assertIn(hostile, self._host_names("hosts_by_traffic_table"))
+
+    def test_proxy_hosts_traffic_leaves_unknown_hosts_unlinked(self):
+        self._hosts_request("nullhost", None, 0, "allow")
+
+        self.assertEqual(self._traffic_cell("unknown"), "unknown")
 
 
 class LegacySourceSchemaTests(unittest.TestCase):

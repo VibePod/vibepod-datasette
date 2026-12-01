@@ -7,6 +7,7 @@ Datasette container for browsing both VibePod SQLite databases:
 - proxy requests include origin container name via `http_requests.source_container_name`
 - all-agent token usage dashboard via `datasette-dashboards` at `/-/dashboards/agent-tokens`
 - built-in HTTP observability dashboard via `datasette-dashboards` at `/-/dashboards/http-requests`
+- proxy hosts dashboard (blocked, passed and busiest hosts) via `datasette-dashboards` at `/-/dashboards/proxy-hosts`
 - agent sessions dashboard via `datasette-dashboards` at `/-/dashboards/agent-sessions`
 - agent proxy requests dashboard via `datasette-dashboards` at `/-/dashboards/agent-proxy-requests`
 - `usage.db` with per-call token usage materialized from `proxy.db` by `scripts/build_usage_cache.py`,
@@ -485,6 +486,65 @@ when it applies a policy; against a proxy that does not record it yet, only thos
 report an error, the rest of the dashboard is unaffected.
 
 If the dashboard reports that `http_requests` is missing, start VibePod traffic capture first (the proxy DB schema is created by `vibepod-proxy` once traffic is recorded).
+
+## Proxy Hosts Dashboard
+
+Open `http://localhost:8001/-/dashboards/proxy-hosts` for a host-by-host view of proxied
+traffic: what the filter blocked, what it let through, and where the requests went. It is built
+on the `proxy` database (`http_requests`, `http_responses`, `http_errors`).
+
+It includes:
+
+- summary cards: filter mode last seen, blocked requests, requests passed with the filter
+  active, distinct hosts
+- filter decisions by profile (blocked vs passed)
+- top hosts by traffic chart (the 12 busiest hosts, colored by error count)
+- blocked hosts table: host, profile, filter mode, block reason, hits, last seen (`allow-miss`
+  rows are candidates for the allow list)
+- passed with filter active table: host, profile, filter mode, hits, last seen (`deny` mode
+  rows are candidates for the deny list); requests captured with the filter off are not listed
+- hosts by traffic table: requests, blocked requests, errors, average duration and last seen
+  per host; each host links to its individual requests in Datasette's table view
+  (`/proxy/http_requests`, newest first, limited to the dashboard's time range, with the
+  `body` and `headers` columns hidden; open a row to see the full request)
+
+Available dashboard filters:
+
+- time range (`1h`, `2h`, `4h`, `24h`, `7d`, `30d`, `3m`, `6m`, `1y`, `all`; default `24h`)
+- host substring match
+- agent (derived from `source_container_name`, e.g. `vibepod-codex-...` -> `codex`)
+- profile (populated from `http_requests.profile`; requests without one read as `unknown`)
+- table row limit (10–500, default 50) for the three tables
+
+Every filter applies to every panel. That includes the filter mode card: it shows the mode
+last seen for the selected agent, profile, host and time range, or `none` when nothing matches.
+
+The same panels also sit on the HTTP Requests dashboard, in a narrower grid with fixed row
+counts. Unlike there, every query here reads `http_requests.profile`, `blocked` and
+`filter_mode`. Against a proxy that does not record those columns yet, this whole dashboard
+reports SQL errors; use the HTTP Requests dashboard until the proxy is updated.
+
+The host link carries the host and the time range, not the agent or profile filter.
+
+### Proxy dashboard performance
+
+`proxy.db` stores every request and response body, and in `http_requests` the filter columns
+(`filter_mode`, `block_reason`) sit behind the body. A query that scans the table for them
+reads every body. Two things keep the proxy-backed dashboards (HTTP Requests, Proxy Hosts,
+Agent Proxy Requests) away from that:
+
+- their time filters compare the stored `timestamp` string directly, so the proxy's
+  `idx_http_requests_ts` index limits each query to the selected range; this relies on the
+  proxy writing UTC ISO 8601 timestamps, which it always does
+- a proxy that ships the dashboard indexes (`idx_http_requests_dash`,
+  `idx_http_requests_host_ts`, `idx_http_responses_dash`, `idx_http_errors_req`) answers the
+  dashboard queries from those indexes alone, for every time range
+
+Without those indexes, short ranges are fast and `30d` or `all` still read most of the
+database.
+
+HTTP Requests and Proxy Hosts do not reload themselves, because every page load runs all of
+their chart queries. Reload the page to pick up new traffic.
 
 ## Agent Sessions Dashboard
 
